@@ -16,7 +16,7 @@ Summary: Virtual switch
 URL: http://www.openvswitch.org/
 Version: 2.17.7
 License: ASL 2.0 and GPLv2
-Release: %{?xsrel}.2%{?dist}
+Release: %{?xsrel}.3%{?dist}
 Source0: openvswitch-2.17.7.tar.gz
 Patch0: 0001-docs-Run-tbl-preprocessor-in-manpage-check-rule.patch
 Patch1: 0001-ovs.tmac-Fix-troff-warning-in-versions-above-groff-1.patch
@@ -44,6 +44,8 @@ Patch1001: openvswitch-2.17.7-add-pythonpath-ipsec.XCP-ng.patch
 Patch1002: openvswitch-2.17.7-CVE-2023-3966-netdev-offload-tc-Check-geneve-metadata-length.backport.patch
 Patch1003: openvswitch-2.17.7-CVE-2023-5366-odp-ND-Follow-Open-Flow-spec-converting-from-OF-to-DP.backport.patch
 Patch1004: ovs-ctl-set-default-ssl-ciphers-and-protocols.patch
+Patch1005: 0025-dpif-netlink-Preserve-upcall-order-in-per-vport-disp.patch
+Patch1006: 0026-ofproto-dpif-upcall-Install-flows-after-executing-th.patch
 
 # Moved form openvswitch.service.d/local.conf in xenserver-release
 Source1: local.conf
@@ -364,6 +366,13 @@ tunnels using IPsec.
 %systemd_postun openvswitch-ipsec.service
 
 %changelog
+* Mon Dec 14 2026 Sebastien Rodot <sebastien.rodot@vates.tech> - 2.17.7-4.3
+- Fix packet reordering on the first packets of a flow not yet in the
+  kernel datapath (e.g. after max-idle). With per-vport upcall dispatch
+  (the only mode XCP-ng's 4.19 kernel supports), each port's upcalls are
+  now handled by a single handler thread, and flows are installed only
+  after the packets of the upcall batch have been executed.
+
 * Fri Sep 25 2026 David Morel <david.morel@vates.tech> - 2.17.7-4.2
 - Drop unused openvswitch-cfg-update as it is replaced by
   openvswitch-config-update provided by xapi-core. This avoids confusion when
