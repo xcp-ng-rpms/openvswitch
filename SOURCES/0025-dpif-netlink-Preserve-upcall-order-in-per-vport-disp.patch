@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sebastien Rodot <sebastien.rodot@vates.tech>
+Date: Thu, 10 Dec 2026 16:22:01 +0100
+Subject: [PATCH] dpif-netlink: Preserve upcall order in per-vport dispatch
+ mode.
+
+In per-vport dispatch mode, the kernel queues the upcalls of a port, in
+order, on a single netlink socket.  Since commit 69c51582ff78
+("dpif-netlink: don't allocate per thread netlink sockets"), that socket
+is in the epoll set of every handler thread (with EPOLLEXCLUSIVE).  When
+a burst of packets misses the kernel flow table, several handlers read
+parts of it concurrently and execute them independently, so the packets
+leave the datapath out of order.
+
+This is what happens on XCP-ng 8.3: its 4.19 dom0 kernel does not
+support per-cpu upcall dispatch, so OVS falls back to per-vport mode.
+The first burst of a flow that is not cached (e.g. after max-idle) is
+delivered reordered between VMs, which breaks the frame ordering a
+bridge must preserve (IEEE 802.1D 6.3.3) and makes the Windows HLK
+network tests fail.
+
+Poll each port's socket from exactly one handler, chosen as the port
+number modulo the number of handlers (the datapath allocates port
+numbers densely, so ports are spread evenly).  The upcalls of a port are
+then read, translated and executed by one thread, in the order the
+kernel queued them.  Packets sent back by userspace() actions use the
+input port's socket, so they stay on the same handler too.
+
+The number of netlink sockets does not change (one per port).  The
+assignment is static: a port is only moved to another handler when the
+channels are rebuilt (e.g. when the number of handlers changes), as
+moving it at runtime could itself reorder packets.  The trade-off is
+that the upcalls of a single port can no longer be spread across
+several handler threads.
+
+Packets of a flow that hit the newly installed kernel flow can still
+overtake upcalls of the same flow that are not executed yet; this patch
+does not address that race.
+
+Per-cpu dispatch mode is not affected.
+
+Signed-off-by: Sebastien Rodot <sebastien.rodot@vates.tech>
+---
+ lib/dpif-netlink.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/lib/dpif-netlink.c b/lib/dpif-netlink.c
+index 6f2c7bc90..60d759080 100644
+--- a/lib/dpif-netlink.c
++++ b/lib/dpif-netlink.c
+@@ -590,12 +590,19 @@ vport_add_channel(struct dpif_netlink *dpif, odp_port_t port_no,
+     }
+ 
+     memset(&event, 0, sizeof event);
+-    event.events = EPOLLIN | EPOLLEXCLUSIVE;
++    event.events = EPOLLIN;
+     event.data.u32 = port_idx;
+ 
+     for (i = 0; i < dpif->n_handlers; i++) {
+         struct dpif_handler *handler = &dpif->handlers[i];
+ 
++        /* Each port's socket is polled by exactly one handler, so that the
++         * upcalls of a port are received and executed in the order the
++         * kernel queued them. */
++        if (i != port_idx % dpif->n_handlers) {
++            continue;
++        }
++
+ #ifndef _WIN32
+         if (epoll_ctl(handler->epoll_fd, EPOLL_CTL_ADD, nl_sock_fd(sock),
+                       &event) < 0) {

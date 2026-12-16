@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sebastien Rodot <sebastien.rodot@vates.tech>
+Date: Thu, 10 Dec 2026 16:23:56 +0100
+Subject: [PATCH] ofproto-dpif-upcall: Install flows after executing the upcall
+ batch.
+
+handle_upcalls() builds the datapath operations of a batch in arrival
+order, the flow put of an upcall coming right before the execution of
+its packet: PUT(flow), EXEC(p0), EXEC(p1), ..., EXEC(pn).
+
+As soon as the datapath applies the PUT, new packets of that flow are
+forwarded by the kernel directly.  They can then overtake p1..pn, which
+are only executed afterwards, and the flow's packets are delivered out
+of order.
+
+Queue the flow puts after all the executions of the batch.  This closes
+the window within a batch.  Packets of the flow that are still queued in
+the upcall socket when the flow is installed can still be overtaken;
+that cannot be fixed from userspace.
+
+When hardware offload is enabled, dpif_netlink_operate() sends the puts
+it offloads immediately but batches the executions, so this change does
+not help there; it does not make the ordering worse either.
+
+Signed-off-by: Sebastien Rodot <sebastien.rodot@vates.tech>
+---
+ ofproto/ofproto-dpif-upcall.c | 28 +++++++++++++++++++---------
+ 1 file changed, 19 insertions(+), 9 deletions(-)
+
+diff --git a/ofproto/ofproto-dpif-upcall.c b/ofproto/ofproto-dpif-upcall.c
+index 53b47073a..3e4da130f 100644
+--- a/ofproto/ofproto-dpif-upcall.c
++++ b/ofproto/ofproto-dpif-upcall.c
+@@ -1643,15 +1643,6 @@ handle_upcalls(struct udpif *udpif, struct upcall *upcalls,
+         const struct dp_packet *packet = upcall->packet;
+         struct ukey_op *op;
+ 
+-        if (should_install_flow(udpif, upcall)) {
+-            struct udpif_key *ukey = upcall->ukey;
+-
+-            if (ukey_install(udpif, ukey)) {
+-                upcall->ukey_persists = true;
+-                put_op_init(&ops[n_ops++], ukey, DPIF_FP_CREATE);
+-            }
+-        }
+-
+         if (upcall->odp_actions.size) {
+             op = &ops[n_ops++];
+             op->ukey = NULL;
+@@ -1669,6 +1660,25 @@ handle_upcalls(struct udpif *udpif, struct upcall *upcalls,
+         }
+     }
+ 
++    /*
++     * The flows are installed after all the packets of the batch have been
++     * executed.  As soon as a flow is installed, new packets that match it
++     * are forwarded by the datapath directly; if the flow were installed
++     * first, those packets could overtake the packets of the same flow that
++     * are later in this batch, and be delivered out of order. */
++    for (i = 0; i < n_upcalls; i++) {
++        struct upcall *upcall = &upcalls[i];
++
++        if (should_install_flow(udpif, upcall)) {
++            struct udpif_key *ukey = upcall->ukey;
++
++            if (ukey_install(udpif, ukey)) {
++                upcall->ukey_persists = true;
++                put_op_init(&ops[n_ops++], ukey, DPIF_FP_CREATE);
++            }
++        }
++    }
++
+     /* Execute batch. */
+     n_opsp = 0;
+     for (i = 0; i < n_ops; i++) {
